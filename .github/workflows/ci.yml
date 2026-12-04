@@ -1,7 +1,7 @@
 # CI/CD for the backend.
 #
 # Every PR and push:     Secret scan + Validate + Image (all three are required checks on main).
-# Push to main only:     push the image to ECR, then hand it to bidnow-devops/infra:
+# Push to main (or Run workflow on main): push the image to ECR, then hand it to bidnow-devops/infra:
 #                          deploy-dev         -> be-dev
 #                          staging-release    -> PR to releases/staging.yaml (a human merges it)
 # This repo never deploys anything itself; infra is the only thing that deploys.
@@ -91,7 +91,7 @@ jobs:
             --ignore-unfixed --exit-code 1 --no-progress "$COMPONENT:ci"
 
       - name: Configure AWS credentials (OIDC, no stored keys)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/gha-ecr-push-${{ github.event.repository.name }}
@@ -99,7 +99,7 @@ jobs:
 
       - name: Push to ECR
         id: push
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         run: |
           registry="${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${AWS_REGION}.amazonaws.com"
           tag="sha-${GITHUB_SHA}"
@@ -120,7 +120,7 @@ jobs:
   release:
     name: Hand over to infra
     needs: image
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

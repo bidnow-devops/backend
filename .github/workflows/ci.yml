@@ -1,0 +1,165 @@
+# CI/CD for the backend.
+#
+# Every PR and push:     Secret scan + Validate + Image (all three are required checks on main).
+# Push to main only:     push the image to ECR, then hand it to bidnow-devops/infra:
+#                          deploy-dev         -> be-dev
+#                          staging-release    -> PR to releases/staging.yaml (a human merges it)
+# This repo never deploys anything itself; infra is the only thing that deploys.
+#
+# Needs: variables AWS_ACCOUNT_ID, DISPATCH_APP_ID; secret DISPATCH_APP_PRIVATE_KEY;
+#        AWS role gha-ecr-push-backend (created by infra/terraform/bootstrap).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1" # weekly re-scan with the newest secret rules and CVEs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AWS_REGION: eu-central-1
+  COMPONENT: backend
+  ECR_REPOSITORY: app-backend
+  INFRA_REPO: infra
+
+jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0 # a secret added and then deleted is still leaked
+      - name: gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --config /repo/.gitleaks.toml --redact --verbose --no-banner
+
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - name: Dependency vulnerability scan (production dependencies)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Tests (build + unit + integration + platform endpoints)
+        run: npm test
+
+  image:
+    name: Image
+    needs: [secret-scan, validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Build image
+        run: docker build -t "$COMPONENT:ci" .
+
+      - name: Trivy - secrets in the image (gate)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.77.0 image --scanners secret --exit-code 1 --no-progress "$COMPONENT:ci"
+
+      # Report only for now: the base image already carries fixable HIGH/CRITICAL CVEs.
+      # Remove continue-on-error once they are fixed, to make this a gate.
+      - name: Trivy - HIGH/CRITICAL vulnerabilities with a fix (report)
+        continue-on-error: true
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.77.0 image --scanners vuln --severity HIGH,CRITICAL \
+            --ignore-unfixed --exit-code 1 --no-progress "$COMPONENT:ci"
+
+      - name: Configure AWS credentials (OIDC, no stored keys)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/gha-ecr-push-${{ github.event.repository.name }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Push to ECR
+        id: push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          registry="${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          tag="sha-${GITHUB_SHA}"
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$registry"
+          # Tags are immutable: on a re-run the image is already there, so reuse it.
+          if ! aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+                --image-ids imageTag="$tag" >/dev/null 2>&1; then
+            docker tag "$COMPONENT:ci" "$registry/$ECR_REPOSITORY:$tag"
+            docker push "$registry/$ECR_REPOSITORY:$tag"
+          fi
+          digest="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$tag" --query 'imageDetails[0].imageDigest' --output text)"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "no valid digest: '$digest'"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Pushed $ECR_REPOSITORY:$tag ($digest)" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Hand over to infra
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: API contract version
+        id: contract
+        run: |
+          if [[ -f api-contract-version ]]; then
+            echo "version=$(tr -d '[:space:]' < api-contract-version)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Token for the infra repo (GitHub App, short-lived)
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          repositories: ${{ env.INFRA_REPO }}
+
+      - name: infra -> deploy-dev
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY_OWNER}/${INFRA_REPO}/dispatches" \
+            -f event_type=deploy-dev \
+            -f "client_payload[component]=$COMPONENT" \
+            -f "client_payload[digest]=$DIGEST" \
+            -f "client_payload[git_sha]=$GITHUB_SHA"
+
+      - name: infra -> staging release PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          CONTRACT: ${{ steps.contract.outputs.version }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY_OWNER}/${INFRA_REPO}/dispatches" \
+            -f event_type=staging-release \
+            -f "client_payload[component]=$COMPONENT" \
+            -f "client_payload[digest]=$DIGEST" \
+            -f "client_payload[git_sha]=$GITHUB_SHA" \
+            -f "client_payload[api_contract_version]=$CONTRACT"

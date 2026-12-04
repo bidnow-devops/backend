@@ -1,0 +1,21 @@
+node_modules
+dist/
+*.tsbuildinfo
+coverage/
+data/
+
+# Secrets: never commit these. Real values belong in GitHub secrets / AWS Secrets Manager.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+id_rsa*
+id_ed25519*
+kubeconfig*
+*credentials*.json
+*service-account*.json
+.npmrc

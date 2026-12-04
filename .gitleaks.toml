@@ -1,0 +1,12 @@
+# gitleaks config: default rules plus project allowlist.
+# Used by the Security workflow and the pre-commit hook.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Not secrets"
+paths = [
+  '''(^|/)node_modules/''',
+  '''(^|/)package-lock\.json$''',
+  '''\.terraform\.lock\.hcl$''',
+]

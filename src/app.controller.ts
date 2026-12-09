@@ -1,4 +1,10 @@
-import { Body, Controller, Get, Post } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  Post,
+  ServiceUnavailableException,
+} from "@nestjs/common";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AppService } from "./app.service";
@@ -33,10 +39,14 @@ export class AppController {
     return { status: "ok" };
   }
 
-  // Readiness: the app can serve traffic. Orders are loaded at startup
-  // (onModuleInit), so once the server answers it is ready.
+  // Readiness: the app can serve traffic, i.e. it can save orders (file loaded, or
+  // the database answers). 503 takes this replica out of the
+  // Service and, through the load balancer's health check, its server out of rotation.
   @Get("readyz")
-  getReadyz() {
+  async getReadyz() {
+    if (!(await this.appService.isReady())) {
+      throw new ServiceUnavailableException("Order storage is not available.");
+    }
     return { status: "ok" };
   }
 
